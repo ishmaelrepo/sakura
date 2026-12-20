@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sakura</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07050a; overflow: hidden; }
+  canvas { display: block; }
+  #stage {
+    position: fixed; left: 16px; bottom: 14px;
+    font: 14px/1.4 system-ui, sans-serif; color: #e9c6d4; opacity: .8;
+  }
+</style>
+<!-- three.js is loaded from the official jsDelivr npm CDN, pinned to one version. -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="stage"></div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+/* ====================== EDIT ME ====================== */
+const CONFIG = {
+  words: ['sakura', 'for you'],   // intro words, one after another. Put a name here!
+  wordSeconds: 3,                 // how long each word is shown
+  trunk: 2.6,                     // trunk height
+  trunkRadius: 0.4,               // trunk thickness
+  limbs: 10,                       // big branches leaving the trunk
+  limbLength: 4.2,                // length of those big branches
+  maxDepth: 11,                    // how many times branches fork (5 = lighter, 7 = heavier)
+  shrink: 0.76,                   // each fork is this fraction of its parent's length
+  ceiling: 12.5,                  // height where the top flattens out
+  leafFromDepth: 5,               // leaves start growing from this fork level (3 = lower limbs stay bare)
+  canopyDots: 12000,              // leaf dots sitting on the branches
+  innerDots: 11000,                // leaf dots filling the middle of the crown
+  dotSize: 0.6,                   // size of each leaf dot
+  dotCloud: 1.7,                  // how big each leaf clump is (bigger = fuller)
+  petalCount: 1500,                // falling petals
+  growSeconds: 5,                 // time for the branches to grow
+  woodColor: 0x8b5a47,
+  blossomPalette: [0xff3d8b, 0xff8fb8],
+};
+/* ===================================================== */
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp01 = (x) => Math.min(1, Math.max(0, x));
+const bell = () => (Math.random() + Math.random() + Math.random() - 1.5) / 1.5;   // -1..1, mostly near 0
+
+// soft round dot, drawn once on a tiny canvas
+function makeDot() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const r = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  r.addColorStop(0, 'rgba(255,255,255,1)');
+  r.addColorStop(0.4, 'rgba(255,255,255,0.6)');
+  r.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = r;
+  g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+}
+const dotTex = makeDot();
+
+// ---------- scene ----------
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 300);
+camera.position.set(0, 8, 31);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5)); // keeps weak GPUs happy
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 6, 0);
+controls.autoRotateSpeed = 0.8;
+
+scene.add(new THREE.HemisphereLight(0xffe0ec, 0x2a1020, 2.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.8);
+sun.position.set(6, 12, 8);
+scene.add(sun);
+
+// ---------- INTRO WORDS: text turned into glowing dots ----------
+function makeWord(text) {
+  const W = 1024, H = 256;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  const face = 'Georgia, "Times New Roman", serif';
+  let size = 170;
+  g.font = `italic ${size}px ${face}`;
+  const m = g.measureText(text).width;
+  if (m > 940) { size = Math.floor(size * 940 / m); g.font = `italic ${size}px ${face}`; }
+  g.fillStyle = '#fff';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(text, W / 2, H / 2);
+  const data = g.getImageData(0, 0, W, H).data;
+  const base = [];
+  const scale = 0.017, textY = 9;
+  for (let y = 0; y < H; y += 3) {
+    for (let x = 0; x < W; x += 3) {
+      if (data[(y * W + x) * 4 + 3] > 128) {
+        base.push((x - W / 2) * scale, (H / 2 - y) * scale + textY, 0);
+      }
+    }
+  }
+  const off = base.map(() => rand(-1, 1) * 5);   // where each dot flies from / to
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(base.slice(), 3));
+  const mat = new THREE.PointsMaterial({
+    color: 0xffb6d3, size: 0.14, map: dotTex, transparent: true, opacity: 0,
+    blending: THREE.AdditiveBlending, depthWrite: false,
+  });
+  scene.add(new THREE.Points(geo, mat));
+  return { geo, mat, base, off };
+}
+const words = CONFIG.words.map(makeWord);
+const introEnd = words.length * CONFIG.wordSeconds;
+
+// ---------- 1. BRANCHES: thick trunk -> limbs (some nearly upright) -> many forks ----------
+const segs = [];   // every little piece of branch: start, end, thickness, fork level
+const queue = [{ p: new THREE.Vector3(0, 0, 0), d: new THREE.Vector3(0.04, 1, 0.03).normalize(),
+                 len: CONFIG.trunk, r: CONFIG.trunkRadius, depth: 0 }];
+
+while (queue.length) {
+  const { p, d, len, r, depth } = queue.shift();
+  const steps = depth < 2 ? 4 : 2;               // thick branches are drawn curvier
+  const rEnd = Math.max(r * 0.85, 0.035);
+  const dir = d.clone();
+  let a = p.clone();
+  for (let s = 0; s < steps; s++) {
+    dir.add(new THREE.Vector3(rand(-0.18, 0.18), rand(-0.08, 0.12), rand(-0.18, 0.18))).normalize();
+    if (a.y > CONFIG.ceiling) { dir.y = Math.min(dir.y, 0); dir.normalize(); }   // flat top
+    const b = a.clone().addScaledVector(dir, len / steps);
+    let r0 = r + (rEnd - r) * (s / steps);
+    const r1 = r + (rEnd - r) * ((s + 1) / steps);
+    if (depth === 0 && s === 0) r0 *= 1.45;     // flared base of the trunk
+    segs.push({ a, b, r0: Math.max(r0, 0.035), r1: Math.max(r1, 0.035), depth });
+    a = b;
+  }
+  const end = a;
+  if (depth >= CONFIG.maxDepth) continue;
+
+  if (depth === 0) {
+    // big limbs: spread round the trunk; angles run from fairly flat to almost upright,
+    // so some branches reach into the middle of the crown
+    const n = CONFIG.limbs;
+    for (let i = 0; i < n; i++) {
+      const az = (i / n) * Math.PI * 2 + rand(-0.35, 0.35);
+      const el = 0.6 + (i / (n - 1)) * 0.85;        // 0.6 (flatter) ... 1.45 (almost vertical)
+      const nd = new THREE.Vector3(Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az));
+      queue.push({ p: end, d: nd, len: CONFIG.limbLength * rand(0.85, 1.15), r: rEnd * 0.62, depth: 1 });
+    }
+  } else {
+    // forks: lean outward a little, wobble, mostly keep rising
+    const out = new THREE.Vector3(end.x, 0, end.z);
+    if (out.lengthSq() > 0.01) out.normalize();
+    const kids = depth === 1 ? 3 : 2 + (Math.random() < 0.4 ? 1 : 0);
+    for (let i = 0; i < kids; i++) {
+      const nd = dir.clone()
+        .add(new THREE.Vector3(rand(-1, 1), rand(-0.4, 0.8), rand(-1, 1)).multiplyScalar(0.7))
+        .addScaledVector(out, 0.25);
+      nd.y = Math.max(nd.y, -0.05);
+      nd.normalize();
+      queue.push({ p: end, d: nd, len: len * CONFIG.shrink * rand(0.9, 1.1), r: rEnd * 0.8, depth: depth + 1 });
+    }
+  }
+}
+
+// turn every piece into a small tapered tube and merge them all into ONE mesh (fast)
+const up = new THREE.Vector3(0, 1, 0);
+const parts = [];
+for (const s of segs) {
+  const v = s.b.clone().sub(s.a);
+  const h = v.length();
+  const g = new THREE.CylinderGeometry(s.r1, s.r0, h, 5, 1, true);
+  g.applyMatrix4(new THREE.Matrix4().compose(
+    s.a.clone().add(s.b).multiplyScalar(0.5),
+    new THREE.Quaternion().setFromUnitVectors(up, v.normalize()),
+    new THREE.Vector3(1, 1, 1)
+  ));
+  parts.push(g);
+}
+const woodGeo = mergeGeometries(parts, false);
+const idxPer = woodGeo.index.count / segs.length;   // indices per piece, used to reveal them one by one
+scene.add(new THREE.Mesh(woodGeo, new THREE.MeshLambertMaterial({
+  color: CONFIG.woodColor, emissive: 0x2a1410,
+})));
+
+// ---------- 2. LEAVES ----------
+const palette = CONFIG.blossomPalette.map((c) => new THREE.Color(c));
+const pick = () => palette[Math.floor(Math.random() * palette.length)];
+const nodes = segs.filter((s) => s.depth >= CONFIG.leafFromDepth).map((s) => s.b);
+const k = CONFIG.dotCloud;
+const dots = [];
+
+// (a) clumps sitting on the branches
+const per = Math.max(3, Math.floor(CONFIG.canopyDots / nodes.length));
+for (const n of nodes) {
+  const base = pick();
+  for (let i = 0; i < per; i++) {
+    const p = new THREE.Vector3(n.x + bell() * k, n.y + bell() * k * 0.75, n.z + bell() * k);
+    p.y = Math.min(p.y, CONFIG.ceiling + 2.2);                    // keeps the top flat
+    dots.push({ p, c: base.clone().multiplyScalar(rand(0.8, 1.1)) });
+  }
+}
+
+// (b) the middle: leaves between each branch point and the trunk's centre line.
+// They only go as far out as the real branches do, so the crown keeps the tree's shape.
+for (let i = 0; i < CONFIG.innerDots; i++) {
+  const n = nodes[Math.floor(Math.random() * nodes.length)];
+  const f = rand(0.08, 1);                                         // 0 = on the centre line, 1 = at the branch
+  const p = new THREE.Vector3(n.x * f + bell() * k, n.y + bell() * k * 0.9, n.z * f + bell() * k);
+  p.y = Math.min(p.y, CONFIG.ceiling + 2.2);
+  dots.push({ p, c: pick().clone().multiplyScalar(rand(0.75, 1.1)) });
+}
+
+let minY = Infinity, maxY = -Infinity;
+for (const d of dots) { minY = Math.min(minY, d.p.y); maxY = Math.max(maxY, d.p.y); }
+const centre = new THREE.Vector3(0, CONFIG.trunk, 0);
+dots.sort((a, b) => a.p.distanceTo(centre) - b.p.distanceTo(centre));   // crown swells outward
+const bl = [], col = [];
+for (const d of dots) {
+  const shade = 0.6 + 0.4 * (d.p.y - minY) / (maxY - minY || 1);        // darker below, brighter on top
+  bl.push(d.p.x, d.p.y, d.p.z);
+  col.push(d.c.r * shade, d.c.g * shade, d.c.b * shade);
+}
+const blossomGeo = new THREE.BufferGeometry();
+blossomGeo.setAttribute('position', new THREE.Float32BufferAttribute(bl, 3));
+blossomGeo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+scene.add(new THREE.Points(blossomGeo, new THREE.PointsMaterial({
+  size: CONFIG.dotSize, map: dotTex, vertexColors: true, alphaTest: 0.35,   // solid round leaves
+})));
+const blossomVerts = bl.length / 3;
+
+// ---------- 3. PETALS: dots that drift down ----------
+const pp = new Float32Array(CONFIG.petalCount * 3);
+const respawn = (i) => {
+  const p = dots[Math.floor(Math.random() * dots.length)].p;
+  pp[i * 3] = p.x; pp[i * 3 + 1] = p.y; pp[i * 3 + 2] = p.z;
+};
+for (let i = 0; i < CONFIG.petalCount; i++) {
+  respawn(i);
+  pp[i * 3 + 1] *= Math.random();   // spread them out at the start
+}
+const petalGeo = new THREE.BufferGeometry();
+petalGeo.setAttribute('position', new THREE.BufferAttribute(pp, 3));
+const petalMat = new THREE.PointsMaterial({
+  color: 0xffc2da, size: 0.3, map: dotTex, transparent: true, opacity: 0,
+  blending: THREE.AdditiveBlending, depthWrite: false,
+});
+scene.add(new THREE.Points(petalGeo, petalMat));
+
+// ---------- ground ring ----------
+const ring = new THREE.Mesh(
+  new THREE.RingGeometry(13, 13.07, 120),
+  new THREE.MeshBasicMaterial({ color: 0x8a4a68, side: THREE.DoubleSide })
+);
+ring.rotation.x = -Math.PI / 2;
+scene.add(ring);
+
+// ---------- animation ----------
+const clock = new THREE.Clock();
+const label = document.getElementById('stage');
+
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  // intro words: dots fly in, hold, then fly apart
+  words.forEach((w, i) => {
+    const u = (t - i * CONFIG.wordSeconds) / CONFIG.wordSeconds;
+    if (u < 0 || u > 1) { w.mat.opacity = 0; return; }
+    const fin = clamp01(u / 0.3), fout = clamp01((u - 0.7) / 0.3);
+    const s = (1 - fin) * (1 - fin) + fout * fout;     // 1 = scattered, 0 = readable
+    w.mat.opacity = fin * (1 - fout);
+    const a = w.geo.attributes.position.array;
+    for (let j = 0; j < a.length; j++) a[j] = w.base[j] + w.off[j] * s;
+    w.geo.attributes.position.needsUpdate = true;
+  });
+
+  // the tree starts after the words
+  const tt = t - introEnd;
+  const grow = clamp01(tt / CONFIG.growSeconds);               // branches
+  const bloom = clamp01((tt - CONFIG.growSeconds * 0.7) / 5);  // then leaves
+  const fall = clamp01((tt - CONFIG.growSeconds - 2) / 3);     // then petals
+
+  woodGeo.setDrawRange(0, Math.floor(segs.length * grow) * idxPer);
+  blossomGeo.setDrawRange(0, Math.floor(blossomVerts * bloom));
+  petalMat.opacity = fall;
+
+  const arr = petalGeo.attributes.position.array;
+  for (let i = 0; i < CONFIG.petalCount; i++) {
+    arr[i * 3 + 1] -= dt * (0.6 + (i % 5) * 0.15);
+    arr[i * 3] += Math.sin(t + i) * dt * 0.45;
+    if (arr[i * 3 + 1] < 0) respawn(i);
+  }
+  petalGeo.attributes.position.needsUpdate = true;
+
+  controls.autoRotate = tt > 0;
+  label.textContent = tt < 0 ? '' : fall > 0 ? 'Petals' : bloom > 0 ? 'Blossoms' : 'Skeleton';
+  controls.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+frame();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
